@@ -62,6 +62,7 @@ if(WIN32)
         src/platform/windows/WindowsVirtualDualSense.cpp
         src/platform/windows/WindowsXInputGamepad.cpp
         src/platform/windows/WindowsPhysicalControllerIsolation.cpp
+        src/platform/windows/WindowsPortReset.cpp
         src/platform/windows/WindowsPhysicalInputSource.cpp
         src/platform/windows/WindowsRunningProcesses.cpp
         src/platform/windows/WindowsSessionControl.cpp

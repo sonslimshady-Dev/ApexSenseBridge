@@ -31,6 +31,7 @@
 #include "platform/PhysicalControllerIsolation.h"
 #include "platform/PhysicalInputFreshnessWatchdog.h"
 #include "platform/PhysicalInputSource.h"
+#include "platform/PortReset.h"
 #include "platform/RunningProcesses.h"
 #include "platform/SessionControl.h"
 #include "platform/XInputGamepad.h"
@@ -135,17 +136,20 @@ int commandBridgeTriggers(int argc, char** argv) {
                globalSessionStop->stopRequested() ||
                (sessionControl && sessionControl->stopRequested());
     };
-    (void)asb::cli::retryDeviceOpen(
-        asb::cli::DeviceOpenRetryPolicy{},
-        [&](asb::cli::DeviceOpenFailure& failure) {
-            error.clear();
-            device = options.deviceIndex
-                ? openSelectedIndex(options.deviceIndex, stopRequested, error, failure)
-                : asb::cli::openFirstVerifiedCandidate(stopRequested, error, failure,
-                                                       candidateSelection);
-            return device.has_value();
-        },
-        stopRequested);
+    const auto openController = [&]() {
+        (void)asb::cli::retryDeviceOpen(
+            asb::cli::DeviceOpenRetryPolicy{},
+            [&](asb::cli::DeviceOpenFailure& failure) {
+                error.clear();
+                device = options.deviceIndex
+                    ? openSelectedIndex(options.deviceIndex, stopRequested, error, failure)
+                    : asb::cli::openFirstVerifiedCandidate(stopRequested, error, failure,
+                                                           candidateSelection);
+                return device.has_value();
+            },
+            stopRequested);
+    };
+    openController();
     if (!device) {
         if (stopRequested()) return cancelStartup();
         const std::string message = "APEX identity check failed: " + error;
@@ -321,6 +325,71 @@ int commandBridgeTriggers(int argc, char** argv) {
                   << asb::flydigi::describeInputTransport(*originalInputTransport)
                   << std::endl;
     }
+    // Declared before the isolation so that it runs after visibility has been
+    // restored on every exit path: a second port reset makes applications such
+    // as Steam rediscover the physical controller.
+    struct PortResetAfterRestore {
+        bool armed = false;
+        ~PortResetAfterRestore() {
+            std::string ignored;
+            if (armed) (void)asb::platform::requestControllerPortReset(ignored);
+        }
+    } portResetAfterRestore;
+    asb::platform::TemporaryPhysicalControllerIsolation physicalIsolation;
+
+    // Hide first, then force the receiver to re-enumerate while nothing of ours
+    // holds it: whoever opened it earlier loses it and cannot open it again.
+    if (asb::platform::portResetHelperInstalled()) {
+        if (stopRequested()) return cancelStartup();
+        startup.enter("port-reset");
+        const auto instanceId = device->info().instanceId;
+        error.clear();
+        if (!physicalIsolation.activate(
+                device->info(), options.sessionToken.value_or(""),
+                profileSwitchRequired
+                    ? std::optional<std::uint8_t>(originalProfile->slot)
+                    : std::nullopt,
+                error, stopRequested)) {
+            if (stopRequested()) return cancelStartup();
+            std::cerr << "Temporary APEX isolation failed: " << error << '\n';
+            return failSession(11, "Temporary APEX isolation failed: " + error);
+        }
+        device.reset();
+        std::string resetError;
+        portResetAfterRestore.armed = true;
+        if (!asb::platform::resetControllerPort(
+                instanceId, std::chrono::milliseconds(8000), stopRequested,
+                resetError)) {
+            if (stopRequested()) return cancelStartup();
+            std::cerr << "Warning: USB port reset failed: " << resetError << '\n';
+        }
+        openController();
+        if (!device) {
+            if (stopRequested()) return cancelStartup();
+            const std::string message =
+                "The APEX did not come back after the USB port reset: " + error;
+            std::cerr << message << '\n';
+            return failSession(3, message);
+        }
+        // Child game interfaces can receive new instance IDs and appear a
+        // moment after the vendor interface.
+        const auto refreshDeadline = std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(4000);
+        bool refreshed = false;
+        do {
+            error.clear();
+            refreshed = physicalIsolation.refreshTargets(device->info(), error);
+            if (!refreshed) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        } while (!refreshed && !stopRequested() &&
+                 std::chrono::steady_clock::now() < refreshDeadline);
+        if (!refreshed) {
+            if (stopRequested()) return cancelStartup();
+            std::cerr << "Temporary APEX isolation failed: " << error << '\n';
+            return failSession(11, "Temporary APEX isolation failed: " + error);
+        }
+        std::cout << "APEX USB port was reset while hidden." << std::endl;
+    }
+
     std::unique_ptr<asb::TriggerResetGuard> resetOnExit;
     if (stopRequested()) return cancelStartup();
     startup.enter("trigger-baseline");
@@ -594,7 +663,6 @@ int commandBridgeTriggers(int argc, char** argv) {
         return cancelStartup();
     }
     startup.enter("isolation");
-    asb::platform::TemporaryPhysicalControllerIsolation physicalIsolation;
     if (sessionControl) sessionControl->markProgress(asb::platform::SessionProgress::VirtualReady);
     if (!physicalIsolation.activate(
             device->info(), options.sessionToken.value_or(""),
